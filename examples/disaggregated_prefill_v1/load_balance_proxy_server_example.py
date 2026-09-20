@@ -1,9 +1,4 @@
-# Adapted from https://github.com/vllm-project/vllm-ascend/blob/main/examples/disaggregated_prefill_v1/load_balance_proxy_server_example.py
-#
-# Modified: Authorization header resolution now prefers the ORIGINAL client
-# request's Authorization header. If the original request carries no
-# Authorization header, fall back to constructing one from the
-# OPENAI_API_KEY environment variable (original upstream behavior).
+# Adapted from https://github.com/vllm-project/vllm/tests/v1/kv_connector/nixl_integration/toy_proxy_server.py
 
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -18,8 +13,11 @@
 # - Load balances requests to multiple prefiller and decoder servers.
 # - Supports OpenAI-compatible /v1/completions and /v1/chat/completions endpoints.
 # - Streams responses from backend servers to clients.
-# - Forwards the client's original Authorization header to backends when
-#   present; otherwise falls back to the OPENAI_API_KEY environment variable.
+# - Prefix-cache aware routing: best-effort session affinity that pins
+#   requests of the same user (or the same prompt prefix) to the same
+#   prefiller so the prefix KV cache stays warm in the prefiller's HBM.
+# - Forwards the client's original Authorization header to the backend
+#   servers; falls back to $OPENAI_API_KEY when the client sends none.
 #
 # Prerequisites:
 # - Python 3.10+
@@ -42,7 +40,7 @@
 # ------------------------------
 # Run the proxy server, specifying the host/port for each prefiller and decoder:
 #
-#   python load_balance_proxy_server_example.py \
+#   python load_balance_proxy_server_prefix_cache.py \
 #     --host 0.0.0.0 --port 9000 --workers 2 \
 #     --prefiller-hosts 127.0.0.1 127.0.0.1 \
 #     --prefiller-ports 8100 8101 \
@@ -51,6 +49,80 @@
 #
 # This will start the proxy on port 9000, load balancing between two prefiller
 # and two decoder servers.
+#
+# Prefix-Cache Aware Routing (Session Affinity)
+# ----------------------------------------------
+# vLLM keeps the KV blocks of a request's prompt prefix in HBM. A follow-up
+# request that shares the same prefix (e.g. the next turn of the same
+# conversation) can skip recomputing those blocks, but only if it lands on
+# the SAME prefiller instance that still holds the cache. Plain least-load
+# balancing scatters such requests across prefillers and destroys the cache
+# hit rate, so this proxy adds best-effort session affinity for prefillers:
+#
+#   python load_balance_proxy_server_prefix_cache.py \
+#     --host 0.0.0.0 --port 9000 \
+#     --prefix-cache-routing user \
+#     --prefix-cache-ttl 3600 \
+#     --prefix-cache-max-sessions 10000 \
+#     --prefiller-hosts 127.0.0.1 127.0.0.1 \
+#     --prefiller-ports 8100 8101 \
+#     --decoder-hosts 127.0.0.1 127.0.0.1 \
+#     --decoder-ports 8200 8201
+#
+# Routing modes (--prefix-cache-routing):
+# - user (default): requests sharing the same user identity are pinned to the
+#   same prefiller. The identity is resolved as:
+#     1. the "X-User-Id" request header (preferred),
+#     2. else the OpenAI "user" field in the request body,
+#     3. else the client's Bearer API key,
+#     4. else the client IP (first "X-Forwarded-For" hop when present).
+#     User ids and API keys are hashed, so raw values never enter proxy state
+#     or logs. Requests without any of those are routed by pure least load.
+# - prefix: requests whose prompt prefix (the first
+#   --prefix-cache-prefix-chars characters) hash to the same value are pinned
+#   together. This also groups *different* users that share a long common
+#   system prompt, which maximizes cache reuse for shared-prefix workloads.
+# - off: disable affinity and fall back to pure least-load scheduling.
+#
+# Example: route by the X-User-Id header sent by your gateway:
+#
+#   curl -X POST http://localhost:9000/v1/chat/completions \
+#     -H "Content-Type: application/json" \
+#     -H "X-User-Id: alice" \
+#     -d '{
+#           "model": "your-model",
+#           "messages": [{"role": "user", "content": "Hello!"}],
+#           "max_tokens": 16
+#         }'
+#
+# Related options:
+# - --prefix-cache-ttl: seconds an unused session-to-prefiller binding stays
+#   valid (default 3600; 0 keeps bindings until evicted by LRU). HBM prefix
+#   cache is evicted over time, so stale bindings must expire.
+# - --prefix-cache-max-sessions: LRU capacity of the binding table
+#   (default 10000).
+# - --prefix-cache-spill-load: pressure threshold on the pinned prefiller
+#   (in scheduler priority units, i.e. the same "active_tokens +
+#   0.3 * active_kv_cache" measure the least-load heap uses; prefill requests
+#   only accumulate active_kv_cache, so the effective threshold is
+#   spill_load / 0.3 of accumulated KV pressure - default 1200 corresponds to
+#   roughly 20-30 concurrent average requests). Above the threshold new
+#   requests of the session spill to the least-loaded prefiller and rebind,
+#   which bounds the imbalance that affinity can create (e.g. many clients
+#   sharing one API key behind a gateway). Set 0 to always keep strict
+#   affinity.
+#
+# Semantics of the affinity:
+# - It is best-effort ("尽量"): if the pinned prefiller was removed or tainted
+#   for draining, the request falls back to least load and the binding is
+#   refreshed to the new instance.
+# - A pinned request still counts towards the pinned server's KV pressure, so
+#   the least-load heap keeps working for everyone else.
+# - Recompute retries (stop_reason == "recomputed") reuse the session key
+#   captured from the original request, so a retried request also returns to
+#   the prefiller that most likely still holds its prefix cache.
+# - The binding table lives in the shared scheduler, so it is consistent
+#   across all uvicorn workers (--workers > 1).
 #
 # Step 3: Send a Request to the Proxy
 # -----------------------------------
@@ -67,7 +139,12 @@
 # Or for chat completions:
 #
 #   curl -X POST http://localhost:9000/v1/chat/completions \
+#     -H "Content-Type: application/json" \
+#     -d '{
+#           "model": "your-model",
 #           "messages": [{"role": "user", "content": "Hello!"}],
+#           "max_tokens": 16
+#         }'
 #
 # Step 4: Health Check
 # --------------------
@@ -77,7 +154,8 @@
 #   curl http://localhost:9000/healthcheck
 #
 # This will return a JSON object with the status and the number of prefiller
-# and decoder instances.
+# and decoder instances. When prefix-cache routing is enabled it also reports
+# the number of tracked sessions and the affinity hit/miss counters.
 #
 # Step 5: Add or Remove Prefiller or Decoder Instances (Optional)
 # ---------------------------------------------------------------
@@ -85,14 +163,20 @@
 # For example, add 2 prefiller instances:
 #
 #   curl -X POST http://localhost:9000/instances/add \
+#     -H "Content-Type: application/json" \
+#     -d '{
 #           "type": "prefill",
 #           "instances": ["127.0.0.1:8102", "127.0.0.1:8103"]
+#         }'
 #
 # or remove 1 decoder instance:
 #
 #   curl -X POST http://localhost:9000/instances/remove \
+#     -H "Content-Type: application/json" \
+#     -d '{
 #           "type": "decode",
 #           "instances": "127.0.0.1:8201"
+#         }'
 #
 # This will return a JSON object with the adding or removing info
 # and the current prefiller and decoder instances.
@@ -104,6 +188,9 @@
 # Notes:
 # - You can scale the number of prefiller and decoder servers as needed.
 # - The proxy will round-robin requests to balance load.
+# - With prefix-cache routing enabled (default "user" mode), the proxy pins
+#   the same session/user to the same prefiller, best-effort, to reuse the
+#   HBM prefix cache; see the "Prefix-Cache Aware Routing" section above.
 # - For production, ensure your backend servers are robust and secure.
 #
 # For more details, see the code and comments in this file.
@@ -112,6 +199,7 @@ import argparse
 import asyncio
 import base64
 import functools
+import hashlib
 import heapq
 import ipaddress
 import json
@@ -122,6 +210,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
@@ -162,6 +251,22 @@ class InstanceInfo:
 
 TAINT_PRIORITY = 1e15
 
+PREFIX_CACHE_ROUTING_OFF = "off"
+PREFIX_CACHE_ROUTING_USER = "user"
+PREFIX_CACHE_ROUTING_PREFIX = "prefix"
+PREFIX_CACHE_ROUTING_MODES = [
+    PREFIX_CACHE_ROUTING_OFF,
+    PREFIX_CACHE_ROUTING_USER,
+    PREFIX_CACHE_ROUTING_PREFIX,
+]
+
+# Default pressure threshold (in scheduler priority units, i.e. the same
+# "active_tokens + 0.3 * active_kv_cache" measure the least-load heap uses;
+# roughly the accumulated pressure of a few concurrent average requests)
+# above which a pinned prefiller spills new requests of the session to the
+# least-loaded prefiller.
+DEFAULT_PREFIX_CACHE_SPILL_LOAD = 1200.0
+
 
 def extract_cached_tokens(response_json: dict) -> int | None:
     usage = response_json.get("usage") or {}
@@ -189,6 +294,88 @@ def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
     return b"data: " + chunk + b"\n\n" if is_sse else chunk
 
 
+def _prompt_piece_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def extract_prompt_prefix_text(req_data: dict) -> str:
+    """Best-effort extraction of the prompt text used for prefix hashing.
+
+    Supports /v1/completions (string or list prompt) and /v1/chat/completions
+    (messages, in order, so the leading characters follow prefix order).
+    """
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list):
+        return "\n".join(_prompt_piece_text(piece) for piece in prompt)
+    messages = req_data.get("messages")
+    if isinstance(messages, list):
+        parts = []
+        for message in messages:
+            if not isinstance(message, dict):
+                parts.append(_prompt_piece_text(message))
+                continue
+            parts.append(f"{message.get('role', '')}:{_prompt_piece_text(message.get('content'))}")
+        return "\n".join(parts)
+    return ""
+
+
+def _hash_identity(value: str) -> str:
+    """Hash an identity so raw user ids / API keys never enter proxy state or logs."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
+def extract_session_key(req_data: dict, request: Request, mode: str, prefix_chars: int) -> str | None:
+    """Resolve the routing key used for prefix-cache aware affinity.
+
+    - "user" mode resolves the user identity as:
+      1. the ``X-User-Id`` request header,
+      2. the OpenAI ``user`` field in the request body,
+      3. the client's Bearer API key,
+      4. the client IP (first ``X-Forwarded-For`` hop when present).
+      User ids and API keys are hashed, so raw values never enter proxy
+      state or logs; client IPs are kept readable for debugging.
+    - "prefix" mode hashes the first ``prefix_chars`` characters of the prompt
+      so every request sharing the same prompt prefix - even from different
+      users - lands on the same prefiller.
+    - "off" mode returns None so routing stays pure least-load.
+    """
+    if mode == PREFIX_CACHE_ROUTING_PREFIX:
+        prefix_text = extract_prompt_prefix_text(req_data)
+        if not prefix_text:
+            return None
+        digest = hashlib.sha256(prefix_text[:prefix_chars].encode("utf-8")).hexdigest()[:16]
+        return f"prefix:{digest}"
+    if mode == PREFIX_CACHE_ROUTING_OFF:
+        return None
+    x_user_id = request.headers.get("x-user-id")
+    if isinstance(x_user_id, str) and x_user_id.strip():
+        return f"xuid:{_hash_identity(x_user_id.strip())}"
+    user = req_data.get("user")
+    if isinstance(user, str) and user.strip():
+        return f"user:{_hash_identity(user.strip())}"
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+        if token:
+            return f"apikey:{_hash_identity(token)}"
+    client_host = None
+    forwarded_for = request.headers.get("x-forwarded-for", "")
+    if forwarded_for:
+        client_host = forwarded_for.split(",")[0].strip()
+    if not client_host and request.client is not None:
+        client_host = request.client.host
+    if client_host:
+        return f"ip:{client_host}"
+    return None
+
+
 global_args: argparse.Namespace | None = None
 shared_scheduler: "SharedProxyScheduler | None" = None
 runtime: "WorkerRuntime | None" = None
@@ -202,12 +389,9 @@ class BackendServer:
     active_tokens: float = 0.0
     active_kv_cache: float = 0.0
     heap_seq: int = 0
-    # Round-robin / LRU tiebreaker: monotonically increasing counter stamped on
-    # the server each time it is picked. When priorities tie (typically at low
-    # concurrency, where in-flight load has already been released to zero), the
-    # heap pops the server that was picked LEAST recently instead of always the
-    # first-added one (the old ``ordinal`` tiebreak), so instances are used in
-    # rotation while least-loaded semantics at high concurrency are preserved.
+    # Monotonic counter of picks, used as the heap tie-breaker so that under
+    # low request rate (equal priorities) the least recently picked server is
+    # chosen instead of always the first registered one.
     pick_seq: int = 0
 
 
@@ -218,6 +402,14 @@ class RolePools:
     servers: dict[str, BackendServer] = field(default_factory=dict)
     heap: list[tuple[float, int, int, str]] = field(default_factory=list)
     tainted: set[str] = field(default_factory=set)
+
+
+@dataclass
+class SessionAffinity:
+    """A session-to-prefiller binding used for prefix-cache aware routing."""
+
+    prefiller_key: str
+    last_seen: float
 
 
 def setup_logging(log_level: str) -> None:
@@ -273,7 +465,14 @@ class SharedProxyScheduler:
     not match) are skipped on pop.
     """
 
-    def __init__(self, prefiller_instances, decoder_instances):
+    def __init__(
+        self,
+        prefiller_instances,
+        decoder_instances,
+        prefix_cache_ttl: float = 3600.0,
+        prefix_cache_max_sessions: int = 10000,
+        prefix_cache_spill_load: float = DEFAULT_PREFIX_CACHE_SPILL_LOAD,
+    ):
         self._lock = threading.RLock()
         self.request_num = 0
         self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
@@ -282,8 +481,13 @@ class SharedProxyScheduler:
             ServerRole.DECODE: RolePools(),
         }
         self._ordinal = 0
-        # Global monotonic counter backing BackendServer.pick_seq (LRU tiebreak).
         self._pick_counter = 0
+        self._prefix_cache_ttl = max(0.0, float(prefix_cache_ttl))
+        self._prefix_cache_max_sessions = max(1, int(prefix_cache_max_sessions))
+        self._prefix_cache_spill_load = max(0.0, float(prefix_cache_spill_load))
+        self._session_prefillers: OrderedDict[str, SessionAffinity] = OrderedDict()
+        self.affinity_hits = 0
+        self.affinity_misses = 0
 
         for host, port in prefiller_instances:
             self._add_server_no_lock(ServerRole.PREFILL, host, port)
@@ -317,8 +521,8 @@ class SharedProxyScheduler:
         pool = self._pool(role)
         entry = pool.servers[key]
         entry.heap_seq += 1
-        # Tiebreak by pick_seq (least-recently-picked first) instead of the
-        # static ordinal, so equal-priority servers rotate at low concurrency.
+        entry.pick_seq = self._pick_counter
+        self._pick_counter += 1
         heapq.heappush(pool.heap, (self._priority(role, entry, key), entry.pick_seq, entry.heap_seq, key))
         if len(pool.heap) > 2 * len(pool.servers):
             self._reset_heap(role)
@@ -382,6 +586,9 @@ class SharedProxyScheduler:
                 "prefill_instances": len(self.prefillers),
                 "decode_instances": len(self.decoders),
                 "request_num": self.request_num,
+                "prefix_cache_sessions": len(self._session_prefillers),
+                "prefix_cache_hits": self.affinity_hits,
+                "prefix_cache_misses": self.affinity_misses,
             }
 
     def _pick_server(
@@ -394,11 +601,6 @@ class SharedProxyScheduler:
     ) -> dict[str, Any]:
         key = self._pop_valid(role)
         entry = self._pool(role).servers[key]
-        # Stamp the LRU counter so that, when priorities tie later, this server
-        # is only picked again after every other equal-priority server has had
-        # its turn (round-robin at low concurrency).
-        entry.pick_seq = self._pick_counter
-        self._pick_counter += 1
         if active_tokens:
             entry.active_tokens += load
         if kv_cache:
@@ -424,17 +626,93 @@ class SharedProxyScheduler:
             entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
         self._push_heap(role, key)
 
-    def begin_request(self, load: float) -> dict[str, Any]:
-        """Pick a prefiller, reserve KV pressure, and count this as an active request."""
+    def _get_affinity_prefiller(self, session_key: str) -> str | None:
+        """Return the pinned prefiller for the session, or None when the
+        binding expired (TTL), was evicted, or points to a dead/draining
+        server."""
+        entry = self._session_prefillers.get(session_key)
+        if entry is None:
+            return None
+        now = time.monotonic()
+        expired = self._prefix_cache_ttl > 0 and now - entry.last_seen > self._prefix_cache_ttl
+        pool = self._pool(ServerRole.PREFILL)
+        if expired or entry.prefiller_key not in pool.servers or entry.prefiller_key in pool.tainted:
+            self._session_prefillers.pop(session_key, None)
+            return None
+        entry.last_seen = now
+        self._session_prefillers.move_to_end(session_key)
+        return entry.prefiller_key
+
+    def _record_affinity(self, session_key: str, prefiller_key: str) -> None:
+        now = time.monotonic()
+        entry = self._session_prefillers.get(session_key)
+        if entry is not None:
+            entry.prefiller_key = prefiller_key
+            entry.last_seen = now
+            self._session_prefillers.move_to_end(session_key)
+            return
+        while len(self._session_prefillers) >= self._prefix_cache_max_sessions:
+            self._session_prefillers.popitem(last=False)
+        self._session_prefillers[session_key] = SessionAffinity(prefiller_key=prefiller_key, last_seen=now)
+
+    def _purge_affinity(self, keys: set[str]) -> None:
+        if not keys or not self._session_prefillers:
+            return
+        for session_key in [k for k, v in self._session_prefillers.items() if v.prefiller_key in keys]:
+            self._session_prefillers.pop(session_key, None)
+
+    def _pick_prefill_server(self, load: float, session_key: str | None) -> dict[str, Any]:
+        """Pick a prefiller with best-effort prefix-cache affinity.
+
+        The session's pinned prefiller is preferred while it is alive, so the
+        prompt prefix stays warm in its HBM KV cache. When the pinned server's
+        pressure exceeds ``_prefix_cache_spill_load`` the request spills to the
+        least-loaded prefiller and the binding moves there, bounding the
+        imbalance affinity could otherwise create.
+        """
+        pool = self._pool(ServerRole.PREFILL)
+        pinned = self._get_affinity_prefiller(session_key) if session_key else None
+        if pinned is not None:
+            pinned_entry = pool.servers[pinned]
+            pinned_load = pinned_entry.active_tokens + pinned_entry.active_kv_cache * 0.3
+            if self._prefix_cache_spill_load > 0 and pinned_load > self._prefix_cache_spill_load:
+                logger.debug(
+                    "Session %s spills from pinned prefiller %s (load %.1f) to least-load.",
+                    session_key,
+                    pinned,
+                    pinned_load,
+                )
+                pinned = None
+        if pinned is not None:
+            key = pinned
+            self.affinity_hits += 1
+        else:
+            key = self._pop_valid(ServerRole.PREFILL)
+            if session_key:
+                self.affinity_misses += 1
+        entry = pool.servers[key]
+        entry.active_kv_cache += load
+        self._push_heap(ServerRole.PREFILL, key)
+        if session_key:
+            self._record_affinity(session_key, key)
+        return {"key": key, "host": entry.host, "port": entry.port}
+
+    def begin_request(self, load: float, session_key: str | None = None) -> dict[str, Any]:
+        """Pick a prefiller, reserve KV pressure, and count this as an active request.
+
+        When ``session_key`` is given (prefix-cache routing enabled), the
+        request is pinned best-effort to the prefiller that already served
+        the same session so the prompt prefix stays cached in its HBM.
+        """
         with self._lock:
-            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            picked = self._pick_prefill_server(load, session_key)
             self.request_num += 1
             return picked
 
-    def reserve_prefill_kv(self, load: float) -> dict[str, Any]:
+    def reserve_prefill_kv(self, load: float, session_key: str | None = None) -> dict[str, Any]:
         """Pick a prefiller for recompute without bumping the active request count."""
         with self._lock:
-            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True)
+            return self._pick_prefill_server(load, session_key)
 
     def pick_decoder(self, load: float) -> dict[str, Any]:
         with self._lock:
@@ -518,6 +796,7 @@ class SharedProxyScheduler:
                 removed = pool.servers.pop(key, None) is not None or removed
                 self.waiting_nodes.pop(key, None)
             pool.tainted.difference_update(keys)
+            self._purge_affinity(keys)
             if removed:
                 self._reset_heap(role, bump_seq=True)
                 self.log_status(f"Remove {role.value} instances: {sorted(keys)}.")
@@ -535,6 +814,7 @@ class SharedProxyScheduler:
                 for key in keys:
                     pool.servers.pop(key, None)
                 pool.tainted.clear()
+                self._purge_affinity(set(keys))
                 self._reset_heap(role, bump_seq=True)
                 self.log_status(f"Remove {role.value} instances after drain: {keys}.")
 
@@ -638,8 +918,6 @@ class NodeListener:
     @staticmethod
     async def check_instance_status(host: str, port: int) -> bool:
         endpoint = "/models"
-        # Background health probe: no original client request is available here,
-        # so fall back to the OPENAI_API_KEY environment variable.
         headers = auth_headers(next_req_id())
         try:
             async with httpx.AsyncClient(timeout=5.0, base_url=build_base_url(host, port)) as client:
@@ -709,6 +987,51 @@ def parse_args() -> argparse.Namespace:
         help="Number of uvicorn worker processes. Scheduling state is shared across workers.",
     )
     parser.add_argument(
+        "--prefix-cache-routing",
+        type=str,
+        default=PREFIX_CACHE_ROUTING_USER,
+        choices=PREFIX_CACHE_ROUTING_MODES,
+        help=(
+            "Prefix-cache aware routing mode for prefiller selection: 'user' pins the same "
+            "user identity (X-User-Id header -> request 'user' field -> API key -> client "
+            "IP) to the same prefiller; 'prefix' pins requests sharing the same prompt "
+            "prefix; 'off' disables affinity and uses pure least-load."
+        ),
+    )
+    parser.add_argument(
+        "--prefix-cache-ttl",
+        type=float,
+        default=3600.0,
+        help=(
+            "Seconds an unused session-to-prefiller binding stays valid before it expires "
+            "(the HBM prefix cache is evicted over time). 0 keeps bindings until they are "
+            "evicted by --prefix-cache-max-sessions."
+        ),
+    )
+    parser.add_argument(
+        "--prefix-cache-max-sessions",
+        type=int,
+        default=10000,
+        help="Maximum number of session-to-prefiller bindings kept, with LRU eviction.",
+    )
+    parser.add_argument(
+        "--prefix-cache-prefix-chars",
+        type=int,
+        default=512,
+        help="Number of leading prompt characters hashed when --prefix-cache-routing is 'prefix'.",
+    )
+    parser.add_argument(
+        "--prefix-cache-spill-load",
+        type=float,
+        default=DEFAULT_PREFIX_CACHE_SPILL_LOAD,
+        help=(
+            "Pressure threshold on the pinned prefiller, in scheduler priority units "
+            "(active_tokens + 0.3 * active_kv_cache), above which new requests of the "
+            "session spill to the least-loaded prefiller (bounds imbalance from affinity). "
+            "0 keeps strict affinity."
+        ),
+    )
+    parser.add_argument(
         "--log-level",
         type=str,
         default="INFO",
@@ -748,7 +1071,13 @@ def bootstrap_parent_process(args: argparse.Namespace) -> None:
     if args.workers <= 1:
         return
 
-    shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
+    shared_scheduler = SharedProxyScheduler(
+        args.prefiller_instances,
+        args.decoder_instances,
+        prefix_cache_ttl=args.prefix_cache_ttl,
+        prefix_cache_max_sessions=args.prefix_cache_max_sessions,
+        prefix_cache_spill_load=args.prefix_cache_spill_load,
+    )
     NodeListener(shared_scheduler)
 
     authkey = os.urandom(16)
@@ -764,7 +1093,13 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
     global shared_scheduler
     if shared_scheduler is not None:
         return shared_scheduler
-    shared_scheduler = SharedProxyScheduler(args.prefiller_instances, args.decoder_instances)
+    shared_scheduler = SharedProxyScheduler(
+        args.prefiller_instances,
+        args.decoder_instances,
+        prefix_cache_ttl=args.prefix_cache_ttl,
+        prefix_cache_max_sessions=args.prefix_cache_max_sessions,
+        prefix_cache_spill_load=args.prefix_cache_spill_load,
+    )
     NodeListener(shared_scheduler)
     return shared_scheduler
 
@@ -914,7 +1249,13 @@ async def stream_service_response(
         first_chunk_sent = False
         try:
             async with client.stream("POST", endpoint, json=req_data, headers=headers) as response:
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    # Buffer the upstream error body so callers can forward the real
+                    # cause (e.g. vLLM's "maximum context length" message) instead of
+                    # dropping it into an empty 200. The body is unreadable once this
+                    # streaming context exits, so read it before raising.
+                    await response.aread()
+                    response.raise_for_status()
                 async for chunk in response.aiter_bytes():
                     first_chunk_sent = True
                     yield chunk
@@ -970,6 +1311,7 @@ async def assign_instances(
     request_length: int,
     *,
     is_initial_request: bool,
+    session_key: str | None = None,
     authorization: str | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
@@ -978,7 +1320,7 @@ async def assign_instances(
     decoder_score = calculate_decode_score(request_length)
     request_id = next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    prefiller = await runtime.schedule(pick_prefill, prefiller_score, session_key=session_key)
     prefiller_key = prefiller["key"]
 
     try:
@@ -991,7 +1333,7 @@ async def assign_instances(
             base_delay=args.retry_delay,
             authorization=authorization,
         )
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
         raise
 
@@ -1001,20 +1343,24 @@ async def assign_instances(
         req_data["kv_transfer_params"] = kv_transfer_params
     prefiller_cached_tokens = extract_cached_tokens(response_json)
 
+    decoder_key = None
     try:
         decoder = await runtime.schedule("pick_decoder", decoder_score)
-    except Exception:
+        decoder_key = decoder["key"]
+        prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
+        decoder_client = await runtime.get_client(ServerRole.DECODE, decoder_key)
+    except (Exception, asyncio.CancelledError):
         await _abort_prefill_selection(runtime, prefiller_key, prefiller_score, is_initial_request=is_initial_request)
+        if decoder_key is not None:
+            await runtime.schedule("release_decoder", decoder_key, decoder_score)
         raise
 
-    prefiller_client = await runtime.get_client(ServerRole.PREFILL, prefiller_key)
-    decoder_client = await runtime.get_client(ServerRole.DECODE, decoder["key"])
     logger.debug("Using %s %s", prefiller_client.base_url, decoder_client.base_url)
     return InstanceInfo(
         request_id=request_id,
         prefiller_key=prefiller_key,
         prefiller_score=prefiller_score,
-        decoder_key=decoder["key"],
+        decoder_key=decoder_key,
         decoder_score=decoder_score,
         decoder_host=decoder["host"],
         decoder_port=decoder["port"],
@@ -1027,12 +1373,32 @@ async def reassign_instances(
     req_data: Any,
     request_length: int,
     previous_instance: InstanceInfo,
+    *,
+    previous_prefiller_kv_released: bool,
+    session_key: str | None = None,
     authorization: str | None = None,
 ) -> InstanceInfo:
     runtime = get_runtime()
-    await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
+    if not previous_prefiller_kv_released:
+        await runtime.schedule("release_prefill_kv", previous_instance.prefiller_key, previous_instance.prefiller_score)
     await runtime.schedule("release_decoder", previous_instance.decoder_key, previous_instance.decoder_score)
-    return await assign_instances(api, req_data, request_length, is_initial_request=False, authorization=authorization)
+    return await assign_instances(
+        api, req_data, request_length, is_initial_request=False, session_key=session_key, authorization=authorization
+    )
+
+
+async def _replay_first_chunk(first_chunk: bytes, gen: Any):
+    """Replay a pre-read first chunk, then stream the rest of ``gen``.
+
+    ``handle_completions_impl`` pre-reads the first chunk of the decode stream
+    before committing the ASGI response head so an initial decode error can be
+    returned with the real HTTP status; this replays that chunk so the client
+    still receives the full stream.
+    """
+    if first_chunk:
+        yield first_chunk
+    async for chunk in gen:
+        yield chunk
 
 
 async def handle_completions_impl(api: str, request: Request):
@@ -1046,8 +1412,14 @@ async def handle_completions_impl(api: str, request: Request):
         req_data = await request.json()
         req_body = await request.body()
         request_length = len(req_body)
+        # Session key for prefix-cache aware routing. It is resolved once from
+        # the original request and reused for recompute retries so a retried
+        # request returns to the prefiller holding its prefix cache.
+        session_key = extract_session_key(req_data, request, args.prefix_cache_routing, args.prefix_cache_prefix_chars)
+        if session_key:
+            logger.debug("Routing request with prefix-cache session key %s.", session_key)
         instance_info = await assign_instances(
-            api, req_data, request_length, is_initial_request=True, authorization=authorization
+            api, req_data, request_length, is_initial_request=True, session_key=session_key, authorization=authorization
         )
         stream_flag = bool(req_data.get("stream", False))
         chat_flag = "messages" in req_data
@@ -1061,9 +1433,54 @@ async def handle_completions_impl(api: str, request: Request):
             origin_prompt = ""
         origin_max_tokens = req_data.get("max_tokens", 16)
 
+        # Pre-open the decode response BEFORE committing the ASGI 200 head so an
+        # initial decode 4xx/5xx/connection failure can be returned with the real
+        # HTTP status code instead of an empty 200. On success the opened stream
+        # (first chunk already read) is handed to generate_stream via these vars.
+        preopened_gen = None
+        preopened_first = b""
+        decoder_client = await runtime.get_client(ServerRole.DECODE, instance_info.decoder_key)
+        preopened_gen = stream_service_response(
+            decoder_client,
+            api,
+            req_data,
+            request_id=instance_info.request_id,
+            max_retries=args.max_retries,
+            base_delay=args.retry_delay,
+            authorization=authorization,
+        )
+        try:
+            preopened_first = await preopened_gen.__anext__()
+        except asyncio.CancelledError:
+            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            request_released = True
+            raise
+        except StopAsyncIteration:
+            preopened_first = b""
+        except httpx.HTTPStatusError as exc:
+            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            request_released = True
+            return Response(
+                content=exc.response.content, status_code=exc.response.status_code, media_type="application/json"
+            )
+        except httpx.RequestError as exc:
+            await _finish_instance(runtime, instance_info, release_prefill_kv=True)
+            request_released = True
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "message": f"Decode backend request to {api} failed: {exc}",
+                        "type": "upstream_error",
+                        "code": "decode_backend_unavailable",
+                    }
+                },
+            )
+
         async def generate_stream():
             nonlocal instance_info
             nonlocal request_released
+            nonlocal preopened_gen, preopened_first
             generated_token = ""
             released_kv = False
             retry_count = 0
@@ -1082,16 +1499,23 @@ async def handle_completions_impl(api: str, request: Request):
             try:
                 while retry:
                     retry = False
-                    decoder_client = await runtime.get_client(ServerRole.DECODE, instance_info.decoder_key)
-                    async for chunk in stream_service_response(
-                        decoder_client,
-                        api,
-                        req_data,
-                        request_id=instance_info.request_id,
-                        max_retries=args.max_retries,
-                        base_delay=args.retry_delay,
-                        authorization=authorization,
-                    ):
+                    if preopened_gen is not None:
+                        # First iteration: consume the decode stream pre-opened by the
+                        # caller so initial 4xx/5xx could be returned with the real status.
+                        gen = _replay_first_chunk(preopened_first, preopened_gen)
+                        preopened_gen = None
+                    else:
+                        decoder_client = await runtime.get_client(ServerRole.DECODE, instance_info.decoder_key)
+                        gen = stream_service_response(
+                            decoder_client,
+                            api,
+                            req_data,
+                            request_id=instance_info.request_id,
+                            max_retries=args.max_retries,
+                            base_delay=args.retry_delay,
+                            authorization=authorization,
+                        )
+                    async for chunk in gen:
                         if not released_kv and chunk:
                             await release_prefill_kv_once()
                         try:
@@ -1147,7 +1571,13 @@ async def handle_completions_impl(api: str, request: Request):
                             req_data["max_tokens"] = origin_max_tokens - completion_tokens + retry_count
                             tmp_request_length = len(json.dumps(req_data).encode("utf-8"))
                             instance_info = await reassign_instances(
-                                api, req_data, tmp_request_length, instance_info, authorization=authorization
+                                api,
+                                req_data,
+                                tmp_request_length,
+                                instance_info,
+                                previous_prefiller_kv_released=released_kv,
+                                session_key=session_key,
+                                authorization=authorization,
                             )
                             released_kv = False
                             break
